@@ -28,7 +28,7 @@ file_client_args = dict(io_backend='disk')
 
 # MGAS requires frame-aligned RGB scores. Uniform sampling skips both files.
 motion_train = '/home/sbj/MG-SFNet/img_diff_ucf101_train_multiscale.json'
-motion_val = '/home/sbj/MG-SFNet//imgdiff_ucf101_val_multiscale.json'
+motion_val = '/home/sbj/MG-SFNet/imgdiff_ucf101_val_multiscale.json'
 
 
 def _sampling(motion_path, *, training, num_clips=1):
