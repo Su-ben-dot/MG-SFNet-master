@@ -149,3 +149,7 @@ mmaction/tools/*
 !demo/*.ipynb
 !projects/stad_tutorial/*.ipynb
 mmaction/.mim
+
+# MG-SFNet precomputed motion scores
+/img_diff_ucf101_train_multiscale.json
+/img_diff_ucf101_val_multiscale.json

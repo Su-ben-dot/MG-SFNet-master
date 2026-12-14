@@ -12,11 +12,9 @@ from mmengine.model.weight_init import kaiming_init
 from mmengine.runner.checkpoint import _load_checkpoint, load_checkpoint
 
 from mmaction.registry import MODELS
+from .attention import MGFM
 from .resnet3d import ResNet3d
-from .attention import MGATMC
-import numpy as np
-from mmengine.logging import MMLogger
-import sys
+
 
 class DeConvModule(BaseModule):
     """A deconv module that bundles deconv/norm/activation layers.
@@ -379,19 +377,15 @@ def build_pathway(cfg: Dict, *args, **kwargs) -> nn.Module:
 
 @MODELS.register_module()
 class ResNet3dSlowFast(BaseModule):
-    """Slowfast backbone with MGA-TMC support.
+    """SlowFast with optional MGAS input and pre-lateral MGFM stages.
 
-    新增：
-    - 支持 direct dual-path input:
-        {'imgs_slow': x_slow, 'imgs_fast': x_fast}
-    - 当输入为 MGAS 双路径时，跳过原始 SlowFast 的内部 interpolate 重采样
+    Stage flags correspond to res2, res3, res4 and res5, in that order.
     """
 
     def __init__(self,
                  pretrained: Optional[str] = None,
                  resample_rate: int = 8,
                  speed_ratio: int = 8,
-                 _mga_debug_printed=False,
                  channel_ratio: int = 8,
                  slow_pathway: Dict = dict(
                      type='resnet3d',
@@ -411,26 +405,23 @@ class ResNet3dSlowFast(BaseModule):
                      conv1_kernel=(5, 7, 7),
                      conv1_stride_t=1,
                      pool1_stride_t=1),
-                 mga_tmc_stages: List[int] = [0, 0, 0, 0],
-                 mga_tmc_cfg: Dict = dict(
-                     reduction=16,
-                     channel_kernel_size=5,
-                     with_residual=True
-                 ),
+                 mgfm_stages: Optional[List[int]] = None,
+                 mga_tmc_stages: Optional[List[int]] = None,
+                 mga_tmc_cfg: Optional[Dict] = None,
                  init_cfg: Optional[Union[Dict, List[Dict]]] = None) -> None:
         super().__init__(init_cfg=init_cfg)
         self.pretrained = pretrained
-        self._mga_debug_printed = _mga_debug_printed
         self.resample_rate = resample_rate
         self.speed_ratio = speed_ratio
         self.channel_ratio = channel_ratio
-        self.mga_tmc_stages = mga_tmc_stages
-        self.mga_tmc_cfg = mga_tmc_cfg
 
-        self._pathway_debug_enable = True
-        self._pathway_debug_max_per_epoch = 10
-        self._pathway_debug_epoch = -1
-        self._pathway_debug_count = 0
+        # Existing configs use mga_tmc_stages. Their reduction, kernel and
+        # residual settings in mga_tmc_cfg do not apply to the fixed MGFM.
+        if mgfm_stages is not None and mga_tmc_stages is not None:
+            raise ValueError('Specify only one MGFM stage list.')
+        if mgfm_stages is None:
+            mgfm_stages = mga_tmc_stages
+        self.mgfm_stages = mgfm_stages or [0, 0, 0, 0]
 
         if slow_pathway['lateral']:
             slow_pathway['speed_ratio'] = speed_ratio
@@ -439,39 +430,19 @@ class ResNet3dSlowFast(BaseModule):
         self.slow_path = build_pathway(slow_pathway)
         self.fast_path = build_pathway(fast_pathway)
 
-        self.mga_modules = nn.ModuleList()
-        self._build_mga_modules_in_init()
+        self.mgfm_modules = self._build_mgfm_modules()
 
-    def _build_mga_modules_in_init(self):
-        slow_base_channels = self.slow_path.base_channels
-        fast_base_channels = self.fast_path.base_channels
-
-        depth = self.slow_path.depth
-        expansion = 1 if depth < 50 else 4
-
-        slow_channels = []
-        fast_channels = []
-        for i in range(4):
-            slow_c = slow_base_channels * (2 ** i) * expansion
-            fast_c = fast_base_channels * (2 ** i) * expansion
-            slow_channels.append(slow_c)
-            fast_channels.append(fast_c)
-
-        for i, insert in enumerate(self.mga_tmc_stages):
-            if insert == 1 and i < len(slow_channels):
-                mga = MGATMC(
-                    slow_channels=slow_channels[i],
-                    fast_channels=fast_channels[i],
-                    temporal_stride=self.speed_ratio,
-                    **self.mga_tmc_cfg
-                )
-                self.mga_modules.append(mga)
-
-                logger = MMLogger.get_current_instance()
-                logger.info(f'Insert MGA-TMC after stage {i+1} with '
-                            f'slow_ch={slow_channels[i]}, fast_ch={fast_channels[i]}')
-            else:
-                self.mga_modules.append(None)
+    def _build_mgfm_modules(self):
+        slow_width = self.slow_path.base_channels * self.slow_path.block.expansion
+        fast_width = self.fast_path.base_channels * self.fast_path.block.expansion
+        modules = nn.ModuleList()
+        for i in range(len(self.slow_path.res_layers)):
+            enabled = i < len(self.mgfm_stages) and self.mgfm_stages[i]
+            modules.append(
+                MGFM(slow_channels=slow_width * 2**i,
+                     fast_channels=fast_width * 2**i,
+                     temporal_stride=self.speed_ratio) if enabled else None)
+        return modules
 
     def init_weights(self, pretrained: Optional[str] = None) -> None:
         if pretrained:
@@ -488,67 +459,14 @@ class ResNet3dSlowFast(BaseModule):
         else:
             raise TypeError('pretrained must be a str or None')
 
-    def _get_epoch_for_debug(self) -> int:
-        try:
-            from mmengine import MessageHub
-            hub = MessageHub.get_current_instance()
-            epoch = hub.get_info('epoch')
-            if epoch is None:
-                return -1
-            return int(epoch)
-        except Exception:
-            return -1
-
-    def _debug_print_current_pathway(self,
-                                     mode_name: str,
-                                     x_slow_raw: torch.Tensor,
-                                     x_fast_raw: torch.Tensor,
-                                     x_input: Optional[torch.Tensor] = None) -> None:
-        if not self._pathway_debug_enable:
-            return
-
-        logger = MMLogger.get_current_instance()
-
-        current_epoch = self._get_epoch_for_debug()
-        if current_epoch != self._pathway_debug_epoch:
-            self._pathway_debug_epoch = current_epoch
-            self._pathway_debug_count = 0
-
-        if self._pathway_debug_count >= self._pathway_debug_max_per_epoch:
-            return
-
-        batch_size = x_fast_raw.shape[0]
-        remain = self._pathway_debug_max_per_epoch - self._pathway_debug_count
-        num_to_count = min(batch_size, remain)
-
-        logger.info('=' * 100)
-        logger.info('[Backbone DEBUG - Pathway Construction]')
-        logger.info(f'Input Mode         : {mode_name}')
-        if x_input is not None:
-            logger.info(f'Original Input     : {tuple(x_input.shape)}')
-        logger.info(f'Slow Raw Shape     : {tuple(x_slow_raw.shape)}')
-        logger.info(f'Fast Raw Shape     : {tuple(x_fast_raw.shape)}')
-
-        if mode_name == 'ORIGINAL_SLOWFAST_INTERPOLATE':
-            logger.info('Behavior           : 使用原始 SlowFast 内部 interpolate 构造双路径')
-        else:
-            logger.info('Behavior           : 直接使用 MGAS 提供的双路径输入，已跳过内部重采样')
-        logger.info('=' * 100)
-
-        self._pathway_debug_count += num_to_count
-
     def _parse_pathway_input(self, x):
-        """支持三种输入：
-        1. 原始单 tensor: x
-        2. dict: {'imgs_slow': x_slow, 'imgs_fast': x_fast}
-        3. tuple/list: (x_slow, x_fast)
-        """
+        """Use MGAS inputs directly or resample a single SlowFast clip."""
         if isinstance(x, dict):
             assert 'imgs_slow' in x and 'imgs_fast' in x
-            return x['imgs_slow'], x['imgs_fast'], 'MGAS_DIRECT_DICT'
+            return x['imgs_slow'], x['imgs_fast']
         elif isinstance(x, (list, tuple)):
             assert len(x) == 2
-            return x[0], x[1], 'MGAS_DIRECT_TUPLE'
+            return x[0], x[1]
         else:
             x_slow_raw = nn.functional.interpolate(
                 x,
@@ -558,17 +476,10 @@ class ResNet3dSlowFast(BaseModule):
                 x,
                 mode='nearest',
                 scale_factor=(1.0 / (self.resample_rate // self.speed_ratio), 1.0, 1.0))
-            return x_slow_raw, x_fast_raw, 'ORIGINAL_SLOWFAST_INTERPOLATE'
+            return x_slow_raw, x_fast_raw
 
     def forward(self, x) -> tuple:
-        x_slow_raw, x_fast_raw, mode_name = self._parse_pathway_input(x)
-
-        if isinstance(x, torch.Tensor):
-            self._debug_print_current_pathway(
-                mode_name, x_slow_raw, x_fast_raw, x_input=x)
-        else:
-            self._debug_print_current_pathway(
-                mode_name, x_slow_raw, x_fast_raw, x_input=None)
+        x_slow_raw, x_fast_raw = self._parse_pathway_input(x)
 
         x_slow = self.slow_path.conv1(x_slow_raw)
         x_slow = self.slow_path.maxpool(x_slow)
@@ -587,31 +498,10 @@ class ResNet3dSlowFast(BaseModule):
             res_layer_fast = getattr(self.fast_path, layer_name)
             x_fast = res_layer_fast(x_fast)
 
-            if i < len(self.mga_tmc_stages) and self.mga_tmc_stages[i] == 1:
-                mga_module = self.mga_modules[i]
-                if mga_module is not None:
-                    if not self._mga_debug_printed:
-                        slow_before = x_slow.detach().clone()
-
-                    x_slow = mga_module(x_slow, x_fast)
-
-                    if not self._mga_debug_printed:
-                        logger = MMLogger.get_current_instance()
-                        diff = (x_slow - slow_before).abs().mean().item()
-
-                        logger.info("======== MGA-TMC VERIFICATION ========")
-                        logger.info(f"Inserted at stage index: {i}")
-                        logger.info(f"Slow feature shape: {x_slow.shape}")
-                        logger.info(f"Fast feature shape: {x_fast.shape}")
-                        logger.info(f"Mean feature difference after MGA: {diff:.6f}")
-
-                        if diff > 0:
-                            logger.info("MGA-TMC is SUCCESSFULLY modifying features.")
-                        else:
-                            logger.warning("MGA-TMC did NOT modify features!")
-
-                        logger.info("=======================================")
-                        self._mga_debug_printed = True
+            # Refine Slow semantics before the standard lateral fusion.
+            mgfm = self.mgfm_modules[i]
+            if mgfm is not None:
+                x_slow = mgfm(x_slow, x_fast)
 
             if (i != len(self.slow_path.res_layers) - 1
                     and self.slow_path.lateral):

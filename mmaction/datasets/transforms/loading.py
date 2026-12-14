@@ -167,12 +167,10 @@ class LoadHVULabel(BaseTransform):
 
 @TRANSFORMS.register_module()
 class LoadMotionScore(BaseTransform):
-    """从 JSON 加载运动分数。
-    向下兼容旧版单尺度 JSON，完美支持新版多尺度 JSON。
+    """Load one RGB difference score per frame and per temporal scale.
 
-    输出：
-        results['local_motion']  -> np.ndarray [T] (对应 step_1)
-        results['global_motion'] -> np.ndarray [T] (对应 step_k)
+    Each step_k array starts with min(k, L) zeros. Legacy SSIM scores
+    cannot be converted to RGB differences by padding or interpolation.
     """
 
     def __init__(self,
@@ -191,52 +189,40 @@ class LoadMotionScore(BaseTransform):
             raw = json.load(f)
 
         self.motion_db = {}
-        for k, v in raw.items():
-            video_name = osp.splitext(osp.basename(k))[0]
-            local_arr, global_arr = self._extract_multiscale_arrays(v)
-            if local_arr is not None:
-                self.motion_db[video_name] = {
-                    'local': np.asarray(local_arr, dtype=np.float32),
-                    'global': np.asarray(global_arr, dtype=np.float32)
-                }
+        for key, data in raw.items():
+            video_name = osp.splitext(osp.basename(key))[0]
+            local, interval = self._extract_multiscale_arrays(data)
+            if len(local) != len(interval):
+                raise ValueError(
+                    f'{video_name}: mismatched motion scales. Regenerate RGB '
+                    'scores with generate_multiscale_diff.py.')
+            self.motion_db[video_name] = {
+                'local': local, 'global': interval
+            }
 
     def _extract_multiscale_arrays(self, video_data):
-        # 1. 新版多尺度格式 {"step_1": [...], "step_8": [...]}
-        if isinstance(video_data, dict) and 'step_1' in video_data:
-            local_arr = video_data.get('step_1')
-            global_arr = video_data.get(self.global_step_key, local_arr)
-            return local_arr, global_arr
-            
-        # 2. 兼容旧版纯列表格式 [0.1, 0.2, ...]
-        if isinstance(video_data, list):
-            return video_data, video_data
-            
-        # 3. 兼容旧版字典格式 {"img_diff": [...]}
-        if isinstance(video_data, dict):
-            for key in ['img_diff', 'frame_diff', 'diff', 'window_energy']:
-                if key in video_data:
-                    return video_data[key], video_data[key]
-                    
-        return None, None
+        arrays = []
+        for key in ('step_1', self.global_step_key):
+            if not isinstance(video_data, dict) or key not in video_data:
+                raise ValueError(f'Missing {key}. Regenerate multiscale RGB scores.')
+            scores = np.asarray(video_data[key], dtype=np.float64)
+            step = int(key.split('_')[1])
+            if (scores.ndim != 1 or scores.size == 0 or
+                    not np.isfinite(scores).all() or np.any(scores < 0) or
+                    np.any(scores[:step] != 0)):
+                raise ValueError(
+                    f'Invalid {key} scores in {self.motion_path}. Regenerate '
+                    'frame-aligned RGB scores with generate_multiscale_diff.py.')
+            arrays.append(scores)
+        return tuple(arrays)
 
-    def _align_to_total_frames(self, motion: np.ndarray, total_frames: int) -> np.ndarray:
-        if total_frames is None or total_frames <= 0:
-            return motion.astype(np.float32)
-
-        motion = np.asarray(motion, dtype=np.float32).reshape(-1)
-
-        if len(motion) == 0:
-            return np.full((total_frames,), self.missing_fill, dtype=np.float32)
-        if len(motion) == total_frames:
-            return motion.astype(np.float32)
-        if len(motion) == total_frames - 1:
-            return np.concatenate([motion[:1], motion], axis=0).astype(np.float32)
-        if len(motion) == 1:
-            return np.full((total_frames,), float(motion[0]), dtype=np.float32)
-
-        src_x = np.linspace(0, 1, len(motion), dtype=np.float32)
-        dst_x = np.linspace(0, 1, total_frames, dtype=np.float32)
-        return np.interp(dst_x, src_x, motion).astype(np.float32)
+    @staticmethod
+    def _align_to_total_frames(motion, total_frames):
+        if total_frames is not None and len(motion) != total_frames:
+            raise ValueError(
+                f'Found {len(motion)} motion scores for {total_frames} frames. '
+                'Check the decoded video and RGB frame source.')
+        return motion
 
     def transform(self, results: dict) -> dict:
         filename = results.get('filename', None)
@@ -258,8 +244,10 @@ class LoadMotionScore(BaseTransform):
             global_motion = np.full((total_frames,), self.missing_fill, dtype=np.float32)
         else:
             motion_data = self.motion_db[video_name]
-            local_motion = self._align_to_total_frames(motion_data['local'], total_frames)
-            global_motion = self._align_to_total_frames(motion_data['global'], total_frames)
+            local_motion = self._align_to_total_frames(
+                motion_data['local'], total_frames)
+            global_motion = self._align_to_total_frames(
+                motion_data['global'], total_frames)
 
         results['local_motion'] = local_motion
         results['global_motion'] = global_motion
@@ -271,13 +259,13 @@ class LoadMotionScore(BaseTransform):
                 f'motion_path={self.motion_path}, '
                 f'global_step_key={self.global_step_key})')
 
-#——————————————————————————————————————————————SampleFrames类————————————————————————
 
 @TRANSFORMS.register_module()
 class SampleFrames(BaseTransform):
-    """Sample frames from the video.
-    支持 uniform 和 mgas 两种策略。
-    包含完整的多尺度金字塔融合逻辑。
+    """Sample uniform clips or motion-guided Slow anchors and Fast groups.
+
+    For MGAS, global_weight is the legacy name for the coefficient lambda
+    of the adjacent-frame response in Eq. 3. mgas_u is mu in Eq. 5.
     """
 
     def __init__(self,
@@ -291,13 +279,10 @@ class SampleFrames(BaseTransform):
                  keep_tail_frames: bool = False,
                  target_fps: Optional[int] = None,
                  sampling_strategy: str = 'uniform',
-
-                 # ===== MGAS 新版多尺度参数 =====
                  mgas_u: float = 0.5,
-                 global_weight: float = 0.5,     # 替代原 stage_weight (\beta)
-                 fast_frames_per_anchor: int = 4,
-                 fast_local_step: int = 1,
-
+                 global_weight: float = 0.7,
+                 fast_frames_per_anchor: int = 8,
+                 fast_local_step: int = 2,
                  # ===== debug =====
                  debug: bool = False,
                  debug_print_interval: int = 1000, 
@@ -318,6 +303,12 @@ class SampleFrames(BaseTransform):
         self.global_weight = float(global_weight)
         self.fast_frames_per_anchor = int(fast_frames_per_anchor)
         self.fast_local_step = int(fast_local_step)
+        if sampling_strategy == 'mgas':
+            if not 0 <= self.global_weight <= 1 or not self.mgas_u > 0:
+                raise ValueError('MGAS requires lambda in [0, 1] and mu > 0.')
+            if min(clip_len, num_clips, self.fast_frames_per_anchor,
+                   self.fast_local_step) < 1:
+                raise ValueError('MGAS lengths and stride must be positive.')
 
         self.debug = debug
         self.debug_print_interval = debug_print_interval
@@ -343,7 +334,8 @@ class SampleFrames(BaseTransform):
         print(f'Total Frames      : {results.get("total_frames", "N/A")}')
         
         if self.sampling_strategy == 'mgas':
-            print(f'[MGAS Params]     : u={self.mgas_u}, global_weight={self.global_weight}, step={self.fast_local_step}')
+            print(f'[MGAS] mu={self.mgas_u}, lambda={self.global_weight}, '
+                  f'stride={self.fast_local_step}')
 
         if slow_inds is not None:
             slow_inds_np = np.asarray(slow_inds)
@@ -482,113 +474,62 @@ class SampleFrames(BaseTransform):
         self._debug_print(results, None, results['frame_inds'])
         return results
 
-    # ------------------------------------------------------------------
-    # 新版 MGAS 逻辑 (多尺度融合)
-    # ------------------------------------------------------------------
     def _normalize_to_prob_and_cdf(self, motion: np.ndarray):
-        motion = np.asarray(motion, dtype=np.float32)
-        motion = np.maximum(motion, 0.0)
-
-        if motion.sum() <= 1e-6:
-            motion = np.ones_like(motion, dtype=np.float32)
-
-        motion = np.power(motion + 1e-6, self.mgas_u)
-        prob = motion / (motion.sum() + 1e-6)
+        """Normalize, smooth and accumulate over the full video (Eqs. 4-7)."""
+        motion = np.asarray(motion, dtype=np.float64)
+        total = motion.sum()
+        if total == 0:
+            # A static video has no preferred temporal location.
+            prob = np.full(motion.shape, 1.0 / motion.size)
+        else:
+            prob = np.power(motion / total, self.mgas_u)
+            prob /= prob.sum()
         cdf = np.cumsum(prob)
-        cdf[-1] = 1.0
+        cdf /= cdf[-1]
         return prob, cdf
 
     def _sample_slow_anchors(self, cdf: np.ndarray) -> np.ndarray:
-        num_total_anchors = self.clip_len * self.num_clips
-        if self.test_mode:
-            u = (np.arange(num_total_anchors, dtype=np.float32) + 0.5) / float(num_total_anchors)
-        else:
-            u = (np.arange(num_total_anchors, dtype=np.float32) + 
-                 np.random.rand(num_total_anchors).astype(np.float32)) / float(num_total_anchors)
-        slow_inds = np.searchsorted(cdf, u, side='left').astype(np.int32)
-        slow_inds = np.maximum.accumulate(slow_inds)
-        return slow_inds
-
-    def _enforce_mgas_anchor_constraints(self, slow_inds: np.ndarray, total_frames: int, fast_offsets: np.ndarray) -> np.ndarray:
-        slow_inds = np.asarray(slow_inds, dtype=np.int32).copy()
-        fast_offsets = np.asarray(fast_offsets, dtype=np.int32)
-
-        if len(slow_inds) == 0: return slow_inds
-
-        min_offset = int(fast_offsets.min())
-        max_offset = int(fast_offsets.max())
-        min_first_anchor = max(4, -min_offset)
-        min_anchor_gap = (max_offset - min_offset) + 1
-        max_anchor = max(0, total_frames - 1 - max_offset)
-
-        slow_inds[0] = max(min_first_anchor, min(slow_inds[0], max_anchor))
-        for i in range(1, len(slow_inds)):
-            lower_bound = slow_inds[i - 1] + min_anchor_gap
-            slow_inds[i] = max(lower_bound, min(slow_inds[i], max_anchor))
-
-        for i in range(len(slow_inds) - 2, -1, -1):
-            upper_bound = slow_inds[i + 1] - min_anchor_gap
-            slow_inds[i] = min(slow_inds[i], upper_bound)
-
-        slow_inds[0] = max(slow_inds[0], min_first_anchor)
-        slow_inds = np.clip(slow_inds, min_first_anchor, max_anchor)
-        return np.maximum.accumulate(slow_inds).astype(np.int32)
-
-    def _get_fast_offsets(self) -> np.ndarray:
-        k = self.fast_frames_per_anchor
-        d = self.fast_local_step
-        if k % 2 == 1:
-            return np.arange(-k // 2, (k // 2) + 1, dtype=np.int32) * d
-        else:
-            return np.arange(-k // 2, k // 2, dtype=np.int32) * d
-
-    def _get_anchor_pos_in_group(self) -> int:
-        return self.fast_frames_per_anchor // 2
+        """Invert the CDF at one probability per stratum (Eqs. 8-9)."""
+        count = self.clip_len * self.num_clips
+        offsets = 0.5 if self.test_mode else np.random.rand(count)
+        u = (np.arange(count) + offsets) / count
+        return np.searchsorted(cdf, u, side='left').astype(np.int32)
 
     def _mgas_transform(self, results: dict) -> dict:
         total_frames = int(results['total_frames'])
         start_index = int(results['start_index'])
+        local = np.asarray(results['local_motion'], dtype=np.float64)
+        interval = np.asarray(results['global_motion'], dtype=np.float64)
+        if (total_frames < 1 or local.shape != (total_frames,) or
+                interval.shape != (total_frames,)):
+            raise ValueError('MGAS needs one score per frame for both scales.')
 
-        # 1. 获取多尺度先验
-        local_motion = np.maximum(results.get('local_motion', np.zeros(total_frames)), 0.0)
-        global_motion = np.maximum(results.get('global_motion', np.zeros(total_frames)), 0.0)
-
-        # 2. 金字塔差分融合 (替代旧版分段均值 prior)
-        slow_motion = local_motion + self.global_weight * global_motion
-
-        # 3. CDF 采样
-        _, cdf = self._normalize_to_prob_and_cdf(slow_motion)
+        # Eq. 3: combine raw responses before normalizing over time.
+        fusion_lambda = self.global_weight
+        motion = fusion_lambda * local + (1 - fusion_lambda) * interval
+        _, cdf = self._normalize_to_prob_and_cdf(motion)
         slow_inds = self._sample_slow_anchors(cdf)
 
-        # 4. 边界约束与展开
-        fast_offsets = self._get_fast_offsets()
-        slow_inds = self._enforce_mgas_anchor_constraints(slow_inds, total_frames, fast_offsets)
-        
-        fast_inds = slow_inds[:, None] + fast_offsets[None, :]
-        fast_inds = np.clip(fast_inds, 0, total_frames - 1).astype(np.int32)
-        fast_inds_flat = fast_inds.reshape(-1)
-
-        # 5. 记录元信息
-        anchor_pos = self._get_anchor_pos_in_group()
-        slow_pos_in_fast = np.arange(len(slow_inds), dtype=np.int32) * self.fast_frames_per_anchor + anchor_pos
-
-        results['frame_inds'] = (fast_inds_flat + start_index).astype(np.int32)
-        results['slow_frame_inds'] = (slow_inds + start_index).astype(np.int32)
+        # Eqs. 10-11: retain repeated anchors and clip only Fast indices.
+        alpha = self.fast_frames_per_anchor
+        offsets = (np.arange(alpha) - alpha // 2) * self.fast_local_step
+        groups = np.clip(slow_inds[:, None] + offsets, 0, total_frames - 1)
+        groups = (groups + start_index).astype(np.int32)
+        results['frame_inds'] = groups.reshape(-1)
+        results['slow_frame_inds'] = slow_inds + start_index
         results['fast_frame_inds'] = results['frame_inds']
-        results['slow_frame_positions_in_fast'] = slow_pos_in_fast.astype(np.int32)
-        
-        results['clip_len'] = self.clip_len * self.fast_frames_per_anchor
+        # FormatShape extracts the Slow positions within each decoded clip.
+        results['slow_frame_positions_in_fast'] = (
+            np.arange(self.clip_len, dtype=np.int32) * alpha + alpha // 2)
+        results['clip_len'] = self.clip_len * alpha
         results['frame_interval'] = None
         results['num_clips'] = self.num_clips
         results['sampling_strategy'] = 'mgas'
-        results['fast_groups'] = fast_inds.astype(np.int32) 
-
-        self._debug_print(results, results['slow_frame_inds'], results['fast_frame_inds'])
+        results['fast_groups'] = groups
+        self._debug_print(results, results['slow_frame_inds'],
+                          results['fast_frame_inds'])
         return results
 
-    # ------------------------------------------------------------------
-    # 总入口 (补充完整)
-    # ------------------------------------------------------------------
     def transform(self, results: dict) -> dict:
         if self.sampling_strategy == 'uniform':
             return self._uniform_transform(results)
