@@ -167,19 +167,26 @@ class LoadHVULabel(BaseTransform):
 
 @TRANSFORMS.register_module()
 class LoadMotionScore(BaseTransform):
-    """Load one RGB difference score per frame and per temporal scale.
+    """Read frame-aligned RGB scores or historical 1 - SSIM pair scores.
 
-    Each step_k array starts with min(k, L) zeros. Legacy SSIM scores
-    cannot be converted to RGB differences by padding or interpolation.
+    Select the format explicitly. The same scale names occur in both caches.
+    SSIM uses the original copy/interpolation alignment. Set align_rgb_frames
+    for raw-frame RGB caches paired with videos decoded at a different length.
     """
 
     def __init__(self,
                  motion_path: str,
                  global_step_key: str = 'step_8',
                  allow_missing: bool = False,
-                 missing_fill: float = 1.0) -> None:
+                 missing_fill: float = 1.0,
+                 motion_metric: str = 'rgb_diff',
+                 align_rgb_frames: bool = False) -> None:
         import json
 
+        if motion_metric not in ('rgb_diff', 'ssim'):
+            raise ValueError(f'Unknown motion metric: {motion_metric}')
+        self.motion_metric = motion_metric
+        self.align_rgb_frames = align_rgb_frames
         self.motion_path = motion_path
         self.global_step_key = global_step_key
         self.allow_missing = allow_missing
@@ -191,8 +198,10 @@ class LoadMotionScore(BaseTransform):
         self.motion_db = {}
         for key, data in raw.items():
             video_name = osp.splitext(osp.basename(key))[0]
+            if video_name in self.motion_db:
+                raise ValueError(f'Duplicate motion key: {video_name}')
             local, interval = self._extract_multiscale_arrays(data)
-            if len(local) != len(interval):
+            if motion_metric == 'rgb_diff' and len(local) != len(interval):
                 raise ValueError(
                     f'{video_name}: mismatched motion scales. Regenerate RGB '
                     'scores with generate_multiscale_diff.py.')
@@ -204,25 +213,47 @@ class LoadMotionScore(BaseTransform):
         arrays = []
         for key in ('step_1', self.global_step_key):
             if not isinstance(video_data, dict) or key not in video_data:
-                raise ValueError(f'Missing {key}. Regenerate multiscale RGB scores.')
+                raise ValueError(f'Missing {key} in {self.motion_path}')
             scores = np.asarray(video_data[key], dtype=np.float64)
-            step = int(key.split('_')[1])
-            if (scores.ndim != 1 or scores.size == 0 or
-                    not np.isfinite(scores).all() or np.any(scores < 0) or
-                    np.any(scores[:step] != 0)):
-                raise ValueError(
-                    f'Invalid {key} scores in {self.motion_path}. Regenerate '
-                    'frame-aligned RGB scores with generate_multiscale_diff.py.')
+            if (scores.ndim != 1 or scores.size == 0
+                    or not np.isfinite(scores).all() or np.any(scores < 0)):
+                raise ValueError(f'Invalid {key} scores in {self.motion_path}')
+            if self.motion_metric == 'rgb_diff':
+                step = int(key.split('_')[1])
+                if np.any(scores[:step] != 0):
+                    raise ValueError(
+                        f'Expected frame-aligned RGB {key} in {self.motion_path}. '
+                        'For a legacy SSIM file set motion_metric="ssim".')
+            else:
+                if np.any(scores > 2):
+                    raise ValueError(
+                        f'Invalid SSIM range for {key} in {self.motion_path}')
+                scores = scores.astype(np.float32)
             arrays.append(scores)
         return tuple(arrays)
 
-    @staticmethod
-    def _align_to_total_frames(motion, total_frames):
-        if total_frames is not None and len(motion) != total_frames:
+    def _align_to_total_frames(self, motion, total_frames, step=1):
+        if total_frames is None or len(motion) == total_frames:
+            return motion
+        if self.motion_metric == 'rgb_diff':
+            if self.align_rgb_frames:
+                # The first 'step' frames have no valid predecessor.
+                aligned = np.zeros(total_frames, dtype=motion.dtype)
+                if min(len(motion), total_frames) > step:
+                    src = np.arange(step, len(motion))
+                    dst = np.linspace(step, len(motion) - 1, total_frames - step)
+                    aligned[step:] = np.interp(dst, src, motion[step:])
+                return aligned
             raise ValueError(
-                f'Found {len(motion)} motion scores for {total_frames} frames. '
+                f'Found {len(motion)} RGB scores for {total_frames} frames. '
                 'Check the decoded video and RGB frame source.')
-        return motion
+        if len(motion) == total_frames - 1:
+            return np.concatenate([motion[:1], motion])
+        # The historical HMDB51 caches used OpenCV, while training uses
+        # Decord. Even step_1 may differ by more than one decoded frame.
+        src = np.linspace(0, 1, len(motion), dtype=np.float32)
+        dst = np.linspace(0, 1, total_frames, dtype=np.float32)
+        return np.interp(dst, src, motion).astype(np.float32)
 
     def transform(self, results: dict) -> dict:
         filename = results.get('filename', None)
@@ -247,7 +278,8 @@ class LoadMotionScore(BaseTransform):
             local_motion = self._align_to_total_frames(
                 motion_data['local'], total_frames)
             global_motion = self._align_to_total_frames(
-                motion_data['global'], total_frames)
+                motion_data['global'], total_frames,
+                step=int(self.global_step_key.split('_')[1]))
 
         results['local_motion'] = local_motion
         results['global_motion'] = global_motion
@@ -257,6 +289,8 @@ class LoadMotionScore(BaseTransform):
     def __repr__(self):
         return (f'{self.__class__.__name__}('
                 f'motion_path={self.motion_path}, '
+                f'motion_metric={self.motion_metric}, '
+                f'align_rgb_frames={self.align_rgb_frames}, '
                 f'global_step_key={self.global_step_key})')
 
 
@@ -264,8 +298,9 @@ class LoadMotionScore(BaseTransform):
 class SampleFrames(BaseTransform):
     """Sample uniform clips or motion-guided Slow anchors and Fast groups.
 
-    For MGAS, global_weight is the legacy name for the coefficient lambda
-    of the adjacent-frame response in Eq. 3. mgas_u is mu in Eq. 5.
+    In legacy MGAS, global_weight scales the interval score added to the
+    local score. The paper mode retains the previous RGB convex combination
+    with global_weight on the local score and no anchor adjustment.
     """
 
     def __init__(self,
@@ -285,7 +320,8 @@ class SampleFrames(BaseTransform):
                  fast_local_step: int = 2,
                  # ===== debug =====
                  debug: bool = False,
-                 debug_print_interval: int = 1000, 
+                 debug_print_interval: int = 1000,
+                 mgas_mode: str = 'paper',
                  **kwargs) -> None:
 
         self.clip_len = clip_len
@@ -299,13 +335,17 @@ class SampleFrames(BaseTransform):
         self.target_fps = target_fps
 
         self.sampling_strategy = sampling_strategy
+        self.mgas_mode = mgas_mode
         self.mgas_u = float(mgas_u)
         self.global_weight = float(global_weight)
         self.fast_frames_per_anchor = int(fast_frames_per_anchor)
         self.fast_local_step = int(fast_local_step)
         if sampling_strategy == 'mgas':
+            if mgas_mode not in ('legacy', 'paper'):
+                raise ValueError(f'Unknown MGAS mode: {mgas_mode}')
             if not 0 <= self.global_weight <= 1 or not self.mgas_u > 0:
-                raise ValueError('MGAS requires lambda in [0, 1] and mu > 0.')
+                raise ValueError(
+                    'MGAS requires global_weight in [0, 1] and mu > 0.')
             if min(clip_len, num_clips, self.fast_frames_per_anchor,
                    self.fast_local_step) < 1:
                 raise ValueError('MGAS lengths and stride must be positive.')
@@ -334,7 +374,8 @@ class SampleFrames(BaseTransform):
         print(f'Total Frames      : {results.get("total_frames", "N/A")}')
         
         if self.sampling_strategy == 'mgas':
-            print(f'[MGAS] mu={self.mgas_u}, lambda={self.global_weight}, '
+            print(f'[MGAS] {self.mgas_mode}, mu={self.mgas_u}, '
+                  f'global_weight={self.global_weight}, '
                   f'stride={self.fast_local_step}')
 
         if slow_inds is not None:
@@ -475,7 +516,17 @@ class SampleFrames(BaseTransform):
         return results
 
     def _normalize_to_prob_and_cdf(self, motion: np.ndarray):
-        """Normalize, smooth and accumulate over the full video (Eqs. 4-7)."""
+        """Use the original smoothing and rounding in legacy mode."""
+        if self.mgas_mode == 'legacy':
+            motion = np.maximum(np.asarray(motion, dtype=np.float32), 0.0)
+            if motion.sum() <= 1e-6:
+                motion = np.ones_like(motion)
+            weights = np.power(motion + 1e-6, self.mgas_u)
+            prob = weights / (weights.sum() + 1e-6)
+            cdf = np.cumsum(prob)
+            cdf[-1] = 1.0
+            return prob, cdf
+
         motion = np.asarray(motion, dtype=np.float64)
         total = motion.sum()
         if total == 0:
@@ -491,28 +542,56 @@ class SampleFrames(BaseTransform):
     def _sample_slow_anchors(self, cdf: np.ndarray) -> np.ndarray:
         """Invert the CDF at one probability per stratum (Eqs. 8-9)."""
         count = self.clip_len * self.num_clips
-        offsets = 0.5 if self.test_mode else np.random.rand(count)
-        u = (np.arange(count) + offsets) / count
+        dtype = np.float32 if self.mgas_mode == 'legacy' else np.float64
+        offsets = 0.5 if self.test_mode else np.random.rand(count).astype(dtype)
+        u = (np.arange(count, dtype=dtype) + offsets) / count
         return np.searchsorted(cdf, u, side='left').astype(np.int32)
+
+    @staticmethod
+    def _enforce_mgas_anchor_constraints(slow_inds, total_frames, offsets):
+        """Separate Fast windows when feasible, preserving the old fallback."""
+        first = max(4, -int(offsets.min()))
+        last = total_frames - 1 - int(offsets.max())
+        if last < first:
+            # No complete window fits. Keep the CDF anchors and clip Fast.
+            return slow_inds
+        gap = int(offsets.max() - offsets.min()) + 1
+        anchors = slow_inds.copy()
+        anchors[0] = np.clip(anchors[0], first, last)
+        for i in range(1, len(anchors)):
+            anchors[i] = max(anchors[i - 1] + gap, min(anchors[i], last))
+        # If all windows fit, shift overflow back from the last anchor.
+        # On shorter clips keep the original forward placement and clipping.
+        if last - first >= gap * (len(anchors) - 1):
+            anchors[-1] = min(anchors[-1], last)
+            for i in range(len(anchors) - 2, -1, -1):
+                anchors[i] = min(anchors[i], anchors[i + 1] - gap)
+        return np.clip(anchors, first, last)
 
     def _mgas_transform(self, results: dict) -> dict:
         total_frames = int(results['total_frames'])
         start_index = int(results['start_index'])
-        local = np.asarray(results['local_motion'], dtype=np.float64)
-        interval = np.asarray(results['global_motion'], dtype=np.float64)
+        legacy = self.mgas_mode == 'legacy'
+        dtype = np.float32 if legacy else np.float64
+        local = np.asarray(results['local_motion'], dtype=dtype)
+        interval = np.asarray(results['global_motion'], dtype=dtype)
         if (total_frames < 1 or local.shape != (total_frames,) or
                 interval.shape != (total_frames,)):
             raise ValueError('MGAS needs one score per frame for both scales.')
 
-        # Eq. 3: combine raw responses before normalizing over time.
-        fusion_lambda = self.global_weight
-        motion = fusion_lambda * local + (1 - fusion_lambda) * interval
+        if legacy:
+            motion = local + self.global_weight * interval
+        else:
+            weight = self.global_weight
+            motion = weight * local + (1 - weight) * interval
         _, cdf = self._normalize_to_prob_and_cdf(motion)
         slow_inds = self._sample_slow_anchors(cdf)
 
-        # Eqs. 10-11: retain repeated anchors and clip only Fast indices.
         alpha = self.fast_frames_per_anchor
         offsets = (np.arange(alpha) - alpha // 2) * self.fast_local_step
+        if legacy:
+            slow_inds = self._enforce_mgas_anchor_constraints(
+                slow_inds, total_frames, offsets)
         groups = np.clip(slow_inds[:, None] + offsets, 0, total_frames - 1)
         groups = (groups + start_index).astype(np.int32)
         results['frame_inds'] = groups.reshape(-1)
@@ -539,9 +618,19 @@ class SampleFrames(BaseTransform):
             raise ValueError(f'Unknown sampling_strategy: {self.sampling_strategy}')
 
     def __repr__(self) -> str:
+        if self.sampling_strategy == 'uniform':
+            return (f'{self.__class__.__name__}('
+                    f'clip_len={self.clip_len}, '
+                    f'frame_interval={self.frame_interval}, '
+                    f'num_clips={self.num_clips}, '
+                    f'temporal_jitter={self.temporal_jitter}, '
+                    f'twice_sample={self.twice_sample}, '
+                    f'out_of_bound_opt={self.out_of_bound_opt}, '
+                    f'test_mode={self.test_mode})')
         return (f'{self.__class__.__name__}('
                 f'clip_len={self.clip_len}, '
                 f'sampling_strategy={self.sampling_strategy}, '
+                f'mgas_mode={self.mgas_mode}, '
                 f'mgas_u={self.mgas_u}, '
                 f'global_weight={self.global_weight}, '
                 f'fast_frames_per_anchor={self.fast_frames_per_anchor}, '

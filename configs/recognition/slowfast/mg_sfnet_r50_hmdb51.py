@@ -5,8 +5,8 @@ _base_ = [
 ]
 
 # Edit these switches before loading the config. Stages are res2 to res5.
-use_mgas = False
-use_mgfm = False
+use_mgas = True
+use_mgfm = True
 mgfm_stages = [0, 1, 1, 0] if use_mgfm else [0, 0, 0, 0]
 
 # The benchmark scripts override the legacy backbone keyword directly.
@@ -26,9 +26,14 @@ ann_file_train = '/mnt/data/HMDB51/hmdb51_train_fix.txt'
 ann_file_val = '/mnt/data/HMDB51/hmdb51_val_fix.txt'
 file_client_args = dict(io_backend='disk')
 
-# MGAS requires frame-aligned RGB scores. Uniform sampling skips both files.
-motion_train = '/home/sbj/mmaction2_MG/img_diff_hmdb51_train_multiscale_fullres.json'
-motion_val = '/home/sbj/mmaction2_MG/img_diff_hmdb51_val_multiscale_fullres.json'
+# Use 'ssim' for the original pairwise scores. Uniform sampling skips both files.
+motion_metric = 'ssim'
+if motion_metric == 'rgb_diff':
+    motion_train = '/home/sbj/MG-SFNet/img_diff_hmdb51_train_multiscale_rgb.json'
+    motion_val = '/home/sbj/MG-SFNet/img_diff_hmdb51_val_multiscale_rgb.json'
+else:
+    motion_train = '/home/sbj/MG-SFNet/img_diff_hmdb51_train_multiscale_fullres.json'
+    motion_val = '/home/sbj/MG-SFNet/img_diff_hmdb51_val_multiscale_fullres.json'
 
 
 def _sampling(motion_path, *, training, num_clips=1):
@@ -47,10 +52,12 @@ def _sampling(motion_path, *, training, num_clips=1):
         dict(
             type='LoadMotionScore',
             motion_path=motion_path,
+            motion_metric=motion_metric,
             global_step_key='step_8'),
         dict(
             **options,
             sampling_strategy='mgas',
+            mgas_mode='legacy',  # Add interval scores and space Slow anchors.
             clip_len=4,
             mgas_u=0.5,
             global_weight=0.7,

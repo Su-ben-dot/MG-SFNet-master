@@ -26,9 +26,14 @@ ann_file_train = '/mnt/data/UCF101/ucf101_train_split_1_videos.txt'
 ann_file_val = '/mnt/data/UCF101/ucf101_val_split_1_videos.txt'
 file_client_args = dict(io_backend='disk')
 
-# MGAS requires frame-aligned RGB scores. Uniform sampling skips both files.
-motion_train = '/home/sbj/MG-SFNet/img_diff_ucf101_train_multiscale.json'
-motion_val = '/home/sbj/MG-SFNet/imgdiff_ucf101_val_multiscale.json'
+# Use 'ssim' for the original pairwise scores. Uniform sampling skips both files.
+motion_metric = 'ssim'
+if motion_metric == 'rgb_diff':
+    motion_train = '/home/sbj/MG-SFNet/img_diff_ucf101_train_multiscale_rgb.json'
+    motion_val = '/home/sbj/MG-SFNet/img_diff_ucf101_val_multiscale_rgb.json'
+else:
+    motion_train = '/home/sbj/MG-SFNet/img_diff_ucf101_train_multiscale.json'
+    motion_val = '/home/sbj/MG-SFNet/img_diff_ucf101_val_multiscale.json'
 
 
 def _sampling(motion_path, *, training, num_clips=1):
@@ -47,10 +52,13 @@ def _sampling(motion_path, *, training, num_clips=1):
         dict(
             type='LoadMotionScore',
             motion_path=motion_path,
+            motion_metric=motion_metric,
+            align_rgb_frames=True,  # Raw frames and Decord can differ in length.
             global_step_key='step_8'),
         dict(
             **options,
             sampling_strategy='mgas',
+            mgas_mode='legacy',  # Add interval scores and space Slow anchors.
             clip_len=4,
             mgas_u=0.5,
             global_weight=0.7,
